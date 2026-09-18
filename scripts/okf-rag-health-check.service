@@ -1,0 +1,11 @@
+[Unit]
+Description=OKF RAG Health Check Service
+After=app-okf-rag.service
+
+[Service]
+Type=oneshot
+User=aldo
+WorkingDirectory=/home/aldo/dev/02-ai-okf-home-lab
+ExecStart=/home/aldo/dev/02-ai-okf-home-lab/venv_rag/bin/python /home/aldo/dev/02-ai-okf-home-lab/scripts/health_check.py
+StandardOutput=journal
+StandardError=journal

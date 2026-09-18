@@ -18,9 +18,6 @@ except Exception:
 
 import sys
 from pathlib import Path
-
-sys.path.insert(0, str(Path(__file__).parent))
-from memory_helper import get_memory_provider
 from typing import List, Dict, Tuple, Optional
 
 
@@ -91,6 +88,9 @@ class OKFRAGPipeline:
                         # In docs/, accept concept-prefix folders AND top-level
                         # project folders like thuis-v4, urbanfix, etc.
                         if subdir == "docs":
+                            # Skip blog/content folders that aren't project docs
+                            if len(parts) >= 2 and parts[0] in ("en", "nl") and parts[1] in ("blog", "posts"):
+                                continue
                             include = (
                                 len(parts) >= 2
                                 and (
@@ -181,59 +181,19 @@ class OKFRAGPipeline:
                 print(f"Warning: Could not process {md_file}: {e}")
 
     def _build_index(self):
-        """Build vector store (Mem0 when configured, else FAISS)"""
+        """Build FAISS vector index."""
         if not self.documents:
             print("No documents loaded")
             return
 
-        # Extract text content for embedding
         texts = [doc[0] for doc in self.documents]
-
-        # Generate embeddings
         print(f"Generating embeddings for {len(texts)} documents...")
         embeddings = self.model.encode(texts)
 
-        if get_memory_provider() == "mem0":
-            from mem0_store import Mem0VectorStore
-
-            self.vector_store = Mem0VectorStore(collection="okf_rag")
-        else:
-            # existing FAISS logic
-            dimension = embeddings.shape[1]
-            self.index = faiss.IndexFlatL2(dimension)
-            self.index.add(embeddings.astype("float32"))
-
-        if self._uses_mem0():
-            # Index documents into Mem0, but only when the bundle changed.
-            # Each add() triggers Mem0's LLM fact-extraction (~1-2 s per doc),
-            # so re-indexing 223 docs on every cold start costs minutes.
-            # A content-hash marker makes this a no-op for unchanged bundles.
-            import hashlib
-
-            marker = self.bundle_path / ".mem0_index_hash"
-            digest = hashlib.sha256(
-                "\n".join(t for t, _ in self.documents).encode()
-            ).hexdigest()
-            if marker.exists() and marker.read_text().strip() == digest:
-                print("Mem0 index up to date (bundle unchanged)")
-                return
-            metadatas = [
-                {**meta, "doc_index": i}
-                for i, (text, meta) in enumerate(self.documents)
-            ]
-            print("Indexing documents into Mem0...")
-            self.vector_store.add(texts, metadatas)
-            marker.write_text(digest + "\n")
-            return
-
-        store = getattr(self, "vector_store", None)
-        if store is not None:
-            print("Built Mem0 vector store (collection=okf_rag)")
-        else:
-            print(f"Built index with {self.index.ntotal} vectors")
-
-    def _uses_mem0(self) -> bool:
-        return getattr(self, "vector_store", None) is not None
+        dimension = embeddings.shape[1]
+        self.index = faiss.IndexFlatL2(dimension)
+        self.index.add(embeddings.astype("float32"))
+        print(f"Built index with {self.index.ntotal} vectors")
 
     def query(self, question: str, k: int = 3) -> List[Dict]:
         """
@@ -246,46 +206,10 @@ class OKFRAGPipeline:
         Returns:
             List of relevant documents with metadata
         """
-        if not self._uses_mem0() and self.index is None:
+        if self.index is None:
             return [{"error": "Index not built"}]
 
-        # Encode the question
         question_embedding = self.model.encode([question])
-
-        if self._uses_mem0():
-            # Mem0 vector store search
-            hits = self.vector_store.search(query=question, limit=k)
-            results = []
-            # Build a path -> (content, metadata) lookup so hits resolve by
-            # their stored source path, not by a positional doc_index that can
-            # go stale when the document list changes between index rebuilds.
-            path_lookup = {meta["path"]: (text, meta) for text, meta in self.documents}
-            for i, hit in enumerate(hits):
-                hit_meta = hit.get("metadata", {})
-                resolved = path_lookup.get(hit_meta.get("path", ""))
-                if resolved is not None:
-                    content, metadata = resolved
-                else:
-                    content, metadata = hit.get("memory", hit.get("text", "")), {
-                        "path": hit_meta.get("path", "unknown"),
-                        "title": hit_meta.get("title", "Untitled"),
-                        "type": hit_meta.get("type", "Unknown"),
-                        "tags": [],
-                        "sources": [],
-                    }
-                score = float(hit.get("score", 0.0))
-                results.append(
-                    {
-                        "rank": i + 1,
-                        # Keep the full body; the answer builder picks the best
-                        # window around the query terms instead of a fixed prefix.
-                        "content": content,
-                        "metadata": metadata,
-                        "distance": 1.0 - score,
-                        "relevance_score": score,
-                    }
-                )
-            return results
 
         # Search the FAISS index
         distances, indices = self.index.search(question_embedding.astype("float32"), k)
@@ -310,39 +234,39 @@ class OKFRAGPipeline:
 
         return results
 
-    def query_with_answer(self, question: str, k: int = 3) -> Dict:
+    def query_with_answer(self, question: str, k: int = 3, bypass_classifier: bool = False, use_llm: bool = True) -> Dict:
         """
-        Query and generate a grounded answer (simplified version)
+        Query and generate a grounded answer.
 
         Args:
             question: The question to ask
             k: Number of context documents to use
-
-        Returns:
-            Dictionary with answer and sources
+            bypass_classifier: If True, skip greeting/off-topic gating
+            use_llm: If False, return raw snippet instead of LLM-generated answer
         """
-        # Gatekeeper: classify query before RAG retrieval
-        from rag.query_classifier import QueryClassifier
-        classifier = QueryClassifier()
-        classification = classifier.classify(question)
+        # Gatekeeper: classify query before RAG retrieval (unless bypassed)
+        if not bypass_classifier:
+            from rag.query_classifier import QueryClassifier
+            classifier = QueryClassifier()
+            classification = classifier.classify(question)
 
-        if classification.type == "greeting":
-            return {
-                "answer": classification.response,
-                "sources": [],
-                "confidence": 1.0,
-                "query": question,
-                "classified_as": "greeting",
-            }
+            if classification.type == "greeting":
+                return {
+                    "answer": classification.response,
+                    "sources": [],
+                    "confidence": 1.0,
+                    "query": question,
+                    "classified_as": "greeting",
+                }
 
-        if classification.type == "off_topic":
-            return {
-                "answer": classification.response,
-                "sources": [],
-                "confidence": 0.0,
-                "query": question,
-                "classified_as": "off_topic",
-            }
+            if classification.type == "off_topic":
+                return {
+                    "answer": classification.response,
+                    "sources": [],
+                    "confidence": 0.0,
+                    "query": question,
+                    "classified_as": "off_topic",
+                }
 
         # Get relevant documents
         results = self.query(question, k)
@@ -405,7 +329,7 @@ class OKFRAGPipeline:
 
         from rag.llm_answer import _generate_answer
         return {
-            "answer": _generate_answer(snippet, question),
+            "answer": _generate_answer(snippet, question) if use_llm else snippet,
             "sources": sources,
             "confidence": float(max_relevance),
             "query": question,

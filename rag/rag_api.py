@@ -18,6 +18,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "rag"))
 
 from rag_query import OKFRAGPipeline
 
+# Per-client raw query: bypasses classification & LLM, returns snippet only.
+_RAW_KWARGS = {"bypass_classifier": True, "use_llm": False}
+
 app = FastAPI(title="OKF RAG API")
 
 app.add_middleware(
@@ -64,6 +67,31 @@ async def search(payload: QueryPayload, api_key: str = Security(get_api_key)):
     return result
 
 
+class RawQueryPayload(BaseModel):
+    question: str
+    k: int = 3
+
+
+@app.post("/search/raw")
+async def search_raw(payload: RawQueryPayload, api_key: str = Security(get_api_key)):
+    """Raw query: bypasses greeting/off-topic gating and skips LLM.
+
+    Returns the best snippet window + sources. Designed for Hermes/skills
+    that want grounded answers without the classifier or LLM layer.
+    """
+    try:
+        result = pipeline.query_with_answer(
+            payload.question, k=payload.k, **_RAW_KWARGS
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    return result
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+@app.get("/")
+async def root():
+    return {"message": "OKF RAG API is running", "docs": "/docs", "health": "/health"}
