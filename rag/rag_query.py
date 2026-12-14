@@ -119,7 +119,7 @@ class OKFRAGPipeline:
 
         # Scan the separate aldo-f-github-io repo for additional docs not
         # already mirrored in the OKF bundle (avoids the recursive-copy loop).
-        self._gh_bundle = Path("/home/aldo/dev/06-apps-aldo-f-github-io")
+        self._gh_bundle = Path(os.environ.get("GH_BUNDLE_PATH", "/home/aldo/dev/06-apps-aldo-f-github-io"))
         for subdir in ("docs", "projects", "specs"):
             dir_path = self._gh_bundle / subdir
             if not dir_path.is_dir():
@@ -246,7 +246,7 @@ class OKFRAGPipeline:
         """
         # Gatekeeper: classify query before RAG retrieval (unless bypassed)
         if not bypass_classifier:
-            from rag.query_classifier import QueryClassifier
+            from query_classifier import QueryClassifier
             classifier = QueryClassifier()
             classification = classifier.classify(question)
 
@@ -327,7 +327,7 @@ class OKFRAGPipeline:
                 "query": question,
             }
 
-        from rag.llm_answer import _generate_answer
+        from llm_answer import _generate_answer
         return {
             "answer": _generate_answer(snippet, question) if use_llm else snippet,
             "sources": sources,

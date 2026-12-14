@@ -12,7 +12,11 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException, Security
 from fastapi.security.api_key import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+import hmac, time, threading
+from collections import defaultdict, deque
+from fastapi import Request
+from fastapi.responses import JSONResponse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "rag"))
 
@@ -26,11 +30,29 @@ app = FastAPI(title="OKF RAG API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://aldo-f.github.io", "http://192.168.0.5:8001"],
-    allow_methods=["POST"],
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "X-API-Key"],
 )
 
-pipeline = OKFRAGPipeline(bundle_path=str(Path(__file__).resolve().parent.parent))
+
+_hits = defaultdict(deque)
+_hits_lock = threading.Lock()
+RATE_LIMIT = int(os.environ.get("RAG_RATE_LIMIT_PER_MIN", "20"))
+@app.middleware("http")
+async def rate_limit(request: Request, call_next):
+    if request.url.path.startswith("/search"):
+        ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "?").split(",")[0].strip()
+        now = time.monotonic()
+        with _hits_lock:
+            q = _hits[ip]
+            while q and q[0] < now - 60:
+                q.popleft()
+            if len(q) >= RATE_LIMIT:
+                return JSONResponse(status_code=429, content={"detail": "Rate limit exceeded"})
+            q.append(now)
+    return await call_next(request)
+
+pipeline = OKFRAGPipeline(bundle_path=os.environ.get("OKF_BUNDLE_PATH", str(Path(__file__).resolve().parent.parent)))
 
 
 API_KEY_NAME = "X-API-Key"
@@ -43,14 +65,14 @@ async def get_api_key(api_key_header: str = Security(api_key_header)):
     expected_key = os.getenv("RAG_API_KEY")
     if not expected_key:
         raise HTTPException(status_code=500, detail="API key not configured on server")
-    if api_key_header != expected_key:
+    if not hmac.compare_digest(api_key_header, expected_key):
         raise HTTPException(status_code=403, detail="Could not validate credentials")
     return api_key_header
 
 
 class QueryPayload(BaseModel):
-    question: str
-    k: int = 3
+    question: str = Field(min_length=1, max_length=1000)
+    k: int = Field(default=3, ge=1, le=10)
 
 
 @app.post("/search")
@@ -60,7 +82,7 @@ async def search(payload: QueryPayload, api_key: str = Security(get_api_key)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     try:
-        from rag.chat_logger import log_chat
+        from chat_logger import log_chat
         log_chat(api_key, payload.question, result.get("answer",""), result.get("sources",[]), float(result.get("confidence", 0.0)), bool(result.get("llm_used", False)))
     except Exception:
         pass
@@ -68,8 +90,8 @@ async def search(payload: QueryPayload, api_key: str = Security(get_api_key)):
 
 
 class RawQueryPayload(BaseModel):
-    question: str
-    k: int = 3
+    question: str = Field(min_length=1, max_length=1000)
+    k: int = Field(default=3, ge=1, le=10)
 
 
 @app.post("/search/raw")

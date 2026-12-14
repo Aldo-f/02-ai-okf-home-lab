@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!requirements-container.txt
+!rag_api.py
+!rag_query.py
+!query_classifier.py
+!llm_answer.py
+!chat_logger.py
