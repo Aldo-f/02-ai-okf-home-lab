@@ -27,9 +27,18 @@ _RAW_KWARGS = {"bypass_classifier": True, "use_llm": False}
 
 app = FastAPI(title="OKF RAG API")
 
+CORS_ALLOW_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get(
+        "CORS_ALLOW_ORIGINS",
+        "https://aldo-f.github.io,https://gh.usful.be,http://192.168.0.5:8001,http://localhost:8001",
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://aldo-f.github.io", "http://192.168.0.5:8001"],
+    allow_origins=CORS_ALLOW_ORIGINS,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Content-Type", "X-API-Key"],
 )
