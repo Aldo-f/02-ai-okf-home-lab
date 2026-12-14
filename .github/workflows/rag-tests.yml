@@ -1,6 +1,6 @@
 name: RAG Tests
 
-# Runs the Mem0 integration tests and the FastAPI endpoint test.
+# Runs the query-classifier tests and the FastAPI endpoint test.
 on:
   push:
     branches: ["**"]
@@ -15,9 +15,12 @@ concurrency:
 
 jobs:
   rag:
-    name: RAG (Mem0 + API)
+    name: RAG (Classifier + API)
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # Dummy key for CI only; the API test and the server must agree on it.
+      RAG_API_KEY: ci-test-key
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,28 +29,38 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: rag/requirements-container.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r rag/requirements.txt
-          pip install fastapi uvicorn httpx pytest requests python-dotenv
+          pip install -r rag/requirements-container.txt
+          pip install httpx pytest requests python-dotenv
 
-      - name: Run Mem0 integration test
+      - name: Run query classifier tests
         env:
-          MEM0_API_KEY: ${{ secrets.MEM0_API_KEY }}
-        run: pytest -q tests/rag/test_mem0_integration.py
+          PYTHONPATH: .
+        run: pytest -q tests/rag/test_query_classifier.py
 
       - name: Start RAG API (background)
-        env:
-          MEM0_API_KEY: ${{ secrets.MEM0_API_KEY }}
         run: |
           nohup python -m uvicorn rag_api:app --host 127.0.0.1 --port 8000 \
             --app-dir rag > /tmp/rag_api.log 2>&1 &
-          sleep 15
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8000/health > /dev/null; then
+              echo "RAG API healthy after ${i} attempt(s)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "RAG API did not become healthy in time"
           cat /tmp/rag_api.log
+          exit 1
 
       - name: Run FastAPI endpoint test
-        env:
-          MEM0_API_KEY: ${{ secrets.MEM0_API_KEY }}
         run: pytest -q tests/api/test_rag_api.py
+
+      - name: Show RAG API log on failure
+        if: failure()
+        run: cat /tmp/rag_api.log || true
